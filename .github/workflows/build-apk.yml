@@ -1,0 +1,125 @@
+name: Build APK from HTML
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      source_zip:
+        description: "Optional ZIP path in the repository, for example site.zip"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Install Cordova
+        run: npm install --global cordova@13.0.0
+
+      - name: Prepare web files
+        env:
+          SOURCE_ZIP: ${{ github.event.inputs.source_zip }}
+        run: |
+          set -euo pipefail
+          SITE_DIR="$RUNNER_TEMP/web-source"
+          UNZIP_DIR="$RUNNER_TEMP/unpacked-zip"
+          SITE_ROOT=""
+          ZIP_PATH=""
+          mkdir -p "$SITE_DIR"
+
+          if [[ -n "${SOURCE_ZIP:-}" ]]; then
+            ZIP_PATH="$GITHUB_WORKSPACE/$SOURCE_ZIP"
+          elif [[ -f "$GITHUB_WORKSPACE/site.zip" ]]; then
+            ZIP_PATH="$GITHUB_WORKSPACE/site.zip"
+          fi
+
+          if [[ -n "$ZIP_PATH" ]]; then
+            if [[ ! -f "$ZIP_PATH" ]]; then
+              echo "ZIP file not found: $ZIP_PATH" >&2
+              exit 1
+            fi
+
+            mkdir -p "$UNZIP_DIR"
+            unzip -q "$ZIP_PATH" -d "$UNZIP_DIR"
+
+            if [[ -f "$UNZIP_DIR/index.html" ]]; then
+              SITE_ROOT="$UNZIP_DIR"
+            else
+              INDEX_FILE="$(find "$UNZIP_DIR" -mindepth 2 -type f -name index.html -print -quit)"
+              if [[ -z "$INDEX_FILE" ]]; then
+                echo "The ZIP must contain an index.html file." >&2
+                exit 1
+              fi
+              SITE_ROOT="$(dirname "$INDEX_FILE")"
+            fi
+          elif [[ -f "$GITHUB_WORKSPACE/www/index.html" ]]; then
+            SITE_ROOT="$GITHUB_WORKSPACE/www"
+          elif [[ -f "$GITHUB_WORKSPACE/index.html" ]]; then
+            SITE_ROOT="$GITHUB_WORKSPACE"
+          else
+            echo "Add www/index.html, root index.html, or a ZIP file." >&2
+            exit 1
+          fi
+
+          if [[ "$SITE_ROOT" == "$GITHUB_WORKSPACE" ]]; then
+            rsync -a \
+              --exclude='.git/' \
+              --exclude='.github/' \
+              --exclude='node_modules/' \
+              --exclude='platforms/' \
+              --exclude='plugins/' \
+              --exclude='build/' \
+              --exclude='*.zip' \
+              "$SITE_ROOT"/ "$SITE_DIR"/
+          else
+            rsync -a "$SITE_ROOT"/ "$SITE_DIR"/
+          fi
+
+          if [[ ! -f "$SITE_DIR/index.html" ]]; then
+            echo "Prepared site is missing index.html." >&2
+            exit 1
+          fi
+
+      - name: Build debug APK
+        run: |
+          APP_DIR="$RUNNER_TEMP/cordova-app"
+          cordova create "$APP_DIR" com.example.webapp WebApp
+          rm -rf "$APP_DIR/www"
+          mkdir -p "$APP_DIR/www"
+          cp -a "$RUNNER_TEMP/web-source/." "$APP_DIR/www/"
+          cd "$APP_DIR"
+          cordova platform add android@14.0.1
+          cordova build android --debug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: webapp-debug-apk
+          path: ${{ runner.temp }}/cordova-app/platforms/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
