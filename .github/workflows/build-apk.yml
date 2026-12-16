@@ -1,125 +1,130 @@
-name: Build APK from HTML
+# Builds an Android APK automatically from a ZIP file or HTML project
+# File path: .github/workflows/build-apk.yml
+name: Build Android APK
 
 on:
+  workflow_dispatch:
   push:
     branches:
-      - main
-  workflow_dispatch:
-    inputs:
-      source_zip:
-        description: "Optional ZIP path in the repository, for example site.zip"
-        required: false
-        type: string
-        default: ""
+      - "main"
 
-permissions:
-  contents: read
+env:
+  APP_NAME: "My Web App"
+  APP_ID: "com.example.mywebapp"
+  APK_NAME: "my-web-app"
+  VERSION_NAME: "1.0.0"
+  VERSION_CODE: "1"
 
 jobs:
-  build:
+  build-apk:
     runs-on: ubuntu-latest
+
     steps:
-      - name: Check out repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
-
-      - name: Install Android SDK packages
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
-
-      - name: Install Cordova
-        run: npm install --global cordova@13.0.0
-
-      - name: Prepare web files
-        env:
-          SOURCE_ZIP: ${{ github.event.inputs.source_zip }}
+      - name: Prepare web files (auto-detect ZIP or HTML)
         run: |
-          set -euo pipefail
-          SITE_DIR="$RUNNER_TEMP/web-source"
-          UNZIP_DIR="$RUNNER_TEMP/unpacked-zip"
-          SITE_ROOT=""
-          ZIP_PATH=""
-          mkdir -p "$SITE_DIR"
+          rm -rf apk-build
+          mkdir -p apk-build/www apk-build/raw
 
-          if [[ -n "${SOURCE_ZIP:-}" ]]; then
-            ZIP_PATH="$GITHUB_WORKSPACE/$SOURCE_ZIP"
-          elif [[ -f "$GITHUB_WORKSPACE/site.zip" ]]; then
-            ZIP_PATH="$GITHUB_WORKSPACE/site.zip"
+          shopt -s nullglob
+          ZIPS=(*.zip)
+          shopt -u nullglob
+
+          if [ ${#ZIPS[@]} -gt 0 ]; then
+            ZIP_PATH="${ZIPS[0]}"
+            echo "ZIP detected: $ZIP_PATH"
+            unzip -oq "$ZIP_PATH" -d apk-build/raw
+            rm -rf apk-build/raw/__MACOSX
+
+            if [ -f "apk-build/raw/index.html" ]; then
+              cp -a apk-build/raw/. apk-build/www/
+            else
+              INDEX_FILE=$(find apk-build/raw -maxdepth 4 -type f -iname "index.html" | sort | head -n 1 || true)
+              if [ -n "$INDEX_FILE" ]; then
+                cp -a "$(dirname "$INDEX_FILE")/." apk-build/www/
+              else
+                ANY_HTML=$(find apk-build/raw -maxdepth 4 -type f \( -iname "*.html" -o -iname "*.htm" \) | sort | head -n 1 || true)
+                if [ -z "$ANY_HTML" ]; then
+                  echo "Error: No HTML file found inside $ZIP_PATH"
+                  exit 1
+                fi
+                cp -a "$(dirname "$ANY_HTML")/." apk-build/www/
+                cp "apk-build/www/$(basename "$ANY_HTML")" apk-build/www/index.html
+              fi
+            fi
+          else
+            echo "No ZIP found. Copying HTML project files..."
+            rsync -a \
+              --exclude='.git' \
+              --exclude='.github' \
+              --exclude='apk-build' \
+              --exclude='node_modules' \
+              --exclude='*.zip' \
+              --exclude='README.md' \
+              --exclude='LICENSE' \
+              ./ apk-build/www/
           fi
 
-          if [[ -n "$ZIP_PATH" ]]; then
-            if [[ ! -f "$ZIP_PATH" ]]; then
-              echo "ZIP file not found: $ZIP_PATH" >&2
+          # Ensure lowercase index.html exists at root of www
+          if [ ! -f "apk-build/www/index.html" ]; then
+            FIRST_HTML=$(find apk-build/www -maxdepth 1 -type f \( -iname "*.html" -o -iname "*.htm" \) | sort | head -n 1 || true)
+            if [ -n "$FIRST_HTML" ]; then
+              cp "$FIRST_HTML" apk-build/www/index.html
+            else
+              echo "Error: index.html not found in repository!"
               exit 1
             fi
-
-            mkdir -p "$UNZIP_DIR"
-            unzip -q "$ZIP_PATH" -d "$UNZIP_DIR"
-
-            if [[ -f "$UNZIP_DIR/index.html" ]]; then
-              SITE_ROOT="$UNZIP_DIR"
-            else
-              INDEX_FILE="$(find "$UNZIP_DIR" -mindepth 2 -type f -name index.html -print -quit)"
-              if [[ -z "$INDEX_FILE" ]]; then
-                echo "The ZIP must contain an index.html file." >&2
-                exit 1
-              fi
-              SITE_ROOT="$(dirname "$INDEX_FILE")"
-            fi
-          elif [[ -f "$GITHUB_WORKSPACE/www/index.html" ]]; then
-            SITE_ROOT="$GITHUB_WORKSPACE/www"
-          elif [[ -f "$GITHUB_WORKSPACE/index.html" ]]; then
-            SITE_ROOT="$GITHUB_WORKSPACE"
-          else
-            echo "Add www/index.html, root index.html, or a ZIP file." >&2
-            exit 1
           fi
+          rm -rf apk-build/raw
+          ls -la apk-build/www
 
-          if [[ "$SITE_ROOT" == "$GITHUB_WORKSPACE" ]]; then
-            rsync -a \
-              --exclude='.git/' \
-              --exclude='.github/' \
-              --exclude='node_modules/' \
-              --exclude='platforms/' \
-              --exclude='plugins/' \
-              --exclude='build/' \
-              --exclude='*.zip' \
-              "$SITE_ROOT"/ "$SITE_DIR"/
-          else
-            rsync -a "$SITE_ROOT"/ "$SITE_DIR"/
-          fi
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
 
-          if [[ ! -f "$SITE_DIR/index.html" ]]; then
-            echo "Prepared site is missing index.html." >&2
-            exit 1
-          fi
+      - name: Setup Java 21 (required by Capacitor 7)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
 
-      - name: Build debug APK
+      - name: Create Capacitor Android project
+        working-directory: apk-build
         run: |
-          APP_DIR="$RUNNER_TEMP/cordova-app"
-          cordova create "$APP_DIR" com.example.webapp WebApp
-          rm -rf "$APP_DIR/www"
-          mkdir -p "$APP_DIR/www"
-          cp -a "$RUNNER_TEMP/web-source/." "$APP_DIR/www/"
-          cd "$APP_DIR"
-          cordova platform add android@14.0.1
-          cordova build android --debug
+          npm init -y
+          npm install @capacitor/core@7 @capacitor/android@7
+          npm install -D @capacitor/cli@7
+          npx cap init "$APP_NAME" "$APP_ID" --web-dir www
+          npx cap add android
+          npx cap sync android
+          sed -i "s/versionCode [0-9]\+/versionCode ${VERSION_CODE}/" android/app/build.gradle
+          sed -i "s/versionName \"[^\"]*\"/versionName \"${VERSION_NAME}\"/" android/app/build.gradle
+
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('apk-build/android/**/*.gradle*', 'apk-build/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Build Debug APK
+        working-directory: apk-build/android
+        run: |
+          chmod +x gradlew
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          ./gradlew assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk "../../${APK_NAME}.apk"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: webapp-debug-apk
-          path: ${{ runner.temp }}/cordova-app/platforms/android/app/build/outputs/apk/debug/app-debug.apk
+          name: ${{ env.APK_NAME }}-apk
+          path: ${{ env.APK_NAME }}.apk
           if-no-files-found: error
+          retention-days: 30
