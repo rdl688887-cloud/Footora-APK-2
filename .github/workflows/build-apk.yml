@@ -1,130 +1,155 @@
-# Builds an Android APK automatically from a ZIP file or HTML project
-# File path: .github/workflows/build-apk.yml
-name: Build Android APK
+name: Build APK from HTML
 
 on:
-  workflow_dispatch:
   push:
     branches:
-      - "main"
+      - main
+  workflow_dispatch:
+    inputs:
+      source_zip:
+        description: "Path to a committed HTML or ZIP, e.g. web/home.html or uploads/app.zip (optional)"
+        required: false
+        type: string
+        default: ""
 
-env:
-  APP_NAME: "My Web App"
-  APP_ID: "com.example.mywebapp"
-  APK_NAME: "my-web-app"
-  VERSION_NAME: "1.0.0"
-  VERSION_CODE: "1"
+permissions:
+  contents: read
 
 jobs:
-  build-apk:
+  build:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout repository
+      - name: Check out repository
         uses: actions/checkout@v4
-
-      - name: Prepare web files (auto-detect ZIP or HTML)
-        run: |
-          rm -rf apk-build
-          mkdir -p apk-build/www apk-build/raw
-
-          shopt -s nullglob
-          ZIPS=(*.zip)
-          shopt -u nullglob
-
-          if [ ${#ZIPS[@]} -gt 0 ]; then
-            ZIP_PATH="${ZIPS[0]}"
-            echo "ZIP detected: $ZIP_PATH"
-            unzip -oq "$ZIP_PATH" -d apk-build/raw
-            rm -rf apk-build/raw/__MACOSX
-
-            if [ -f "apk-build/raw/index.html" ]; then
-              cp -a apk-build/raw/. apk-build/www/
-            else
-              INDEX_FILE=$(find apk-build/raw -maxdepth 4 -type f -iname "index.html" | sort | head -n 1 || true)
-              if [ -n "$INDEX_FILE" ]; then
-                cp -a "$(dirname "$INDEX_FILE")/." apk-build/www/
-              else
-                ANY_HTML=$(find apk-build/raw -maxdepth 4 -type f \( -iname "*.html" -o -iname "*.htm" \) | sort | head -n 1 || true)
-                if [ -z "$ANY_HTML" ]; then
-                  echo "Error: No HTML file found inside $ZIP_PATH"
-                  exit 1
-                fi
-                cp -a "$(dirname "$ANY_HTML")/." apk-build/www/
-                cp "apk-build/www/$(basename "$ANY_HTML")" apk-build/www/index.html
-              fi
-            fi
-          else
-            echo "No ZIP found. Copying HTML project files..."
-            rsync -a \
-              --exclude='.git' \
-              --exclude='.github' \
-              --exclude='apk-build' \
-              --exclude='node_modules' \
-              --exclude='*.zip' \
-              --exclude='README.md' \
-              --exclude='LICENSE' \
-              ./ apk-build/www/
-          fi
-
-          # Ensure lowercase index.html exists at root of www
-          if [ ! -f "apk-build/www/index.html" ]; then
-            FIRST_HTML=$(find apk-build/www -maxdepth 1 -type f \( -iname "*.html" -o -iname "*.htm" \) | sort | head -n 1 || true)
-            if [ -n "$FIRST_HTML" ]; then
-              cp "$FIRST_HTML" apk-build/www/index.html
-            else
-              echo "Error: index.html not found in repository!"
-              exit 1
-            fi
-          fi
-          rm -rf apk-build/raw
-          ls -la apk-build/www
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          persist-credentials: false
 
-      - name: Setup Java 21 (required by Capacitor 7)
+      - name: Prepare web files
+        env:
+          SOURCE_PATH: ${{ inputs.source_zip }}
+        shell: python
+        run: |
+          import os
+          import shutil
+          from pathlib import Path
+          from zipfile import BadZipFile, ZipFile
+
+          repo = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          temp = Path(os.environ["RUNNER_TEMP"]).resolve()
+          html = {".html", ".htm"}
+          print(f"Checking branch {os.environ['GITHUB_REF_NAME']!r}, commit {os.environ['GITHUB_SHA'][:8]}", flush=True)
+
+          def fail(message):
+              print("::error::" + message, flush=True)
+              raise SystemExit(1)
+
+          def ignore(folder, names):
+              return {n for n in names if n.startswith(".") or n in
+                      {"node_modules", "platforms", "plugins", "__MACOSX"} or Path(folder, n).is_symlink()}
+
+          def choose(root, in_zip=False):
+              defaults = ("index.html",) if in_zip else ("site.zip", "www/index.html", "index.html")
+              for name in defaults:
+                  path = root / name
+                  if path.is_file() and path == path.resolve():
+                      return path
+
+              types = html if in_zip else html | {".zip"}
+              files = []
+              for folder, dirs, names in os.walk(root):
+                  skipped = ignore(folder, dirs + names)
+                  dirs[:] = sorted(set(dirs) - skipped)
+                  files.extend(Path(folder, n) for n in sorted(set(names) - skipped) if Path(n).suffix.lower() in types)
+              if len(files) == 1:
+                  return files[0]
+              if not files:
+                  if in_zip:
+                      fail("No HTML in this ZIP. Include the site's index.html and its assets in the archive.")
+                  fail("No site in this commit. In Code > Add file > Upload files, add index.html or site.zip on this branch, commit it, then start a new run. Re-running the old job uses the old commit.")
+
+              # Prefer a single outer index, not a random page from a multi-page site.
+              indexes = [p for p in files if p.name.lower() in {"index.html", "index.htm"}]
+              if indexes and not any(p.suffix.lower() == ".zip" for p in files):
+                  depth = min(len(p.parts) for p in indexes)
+                  outer = [p for p in indexes if len(p.parts) == depth]
+                  if len(outer) == 1:
+                      return outer[0]
+              print("Possible sources (up to 20):", flush=True)
+              for path in files[:20]:
+                  print("  " + repr(path.relative_to(root).as_posix()), flush=True)
+              if in_zip:
+                  fail("Several possible ZIP entry pages. Put the intended index.html at the root of the archive.")
+              fail("Several possible sources. Start Run workflow on this branch and enter the exact path of the HTML or ZIP you want.")
+
+          requested = os.environ.get("SOURCE_PATH", "").strip()
+          if requested:
+              relative = Path(requested)
+              if relative.is_absolute() or any(p.startswith(".") for p in relative.parts) or "://" in requested:
+                  fail("Use a repository-relative path such as uploads/app.zip, not a URL or a path on your phone.")
+              source = repo / relative
+              print(f"Requested: {requested!r}", flush=True)
+              if not source.is_file() or source != source.resolve():
+                  fail("File not found as a regular file on this branch. Check the spelling, case and folder in the Code tab, commit the file, then start a NEW run.")
+              if source.suffix.lower() not in html | {".zip"}:
+                  fail("Choose an HTML file or a ZIP containing your website.")
+          else:
+              source = choose(repo)
+          print(f"Selected: {source.relative_to(repo).as_posix()!r}", flush=True)
+
+          if source.suffix.lower() == ".zip":
+              unpacked = temp / "unpacked-zip"
+              try:
+                  with ZipFile(source) as archive:
+                      archive.extractall(unpacked)
+              except (BadZipFile, OSError, RuntimeError):
+                  fail("Cannot unpack this ZIP. Upload a valid ZIP without a password.")
+              source = choose(unpacked, in_zip=True)
+              print(f"Page in ZIP: {source.relative_to(unpacked).as_posix()!r}", flush=True)
+
+          def skip_assets(folder, names):
+              return ignore(folder, names) | {n for n in names if n.lower().endswith((".zip", ".apk", ".jks", ".keystore"))}
+
+          site = temp / "web-source"
+          shutil.copytree(source.parent, site, ignore=skip_assets)
+          if source.name != "index.html":
+              shutil.copyfile(source, site / "index.html")
+          if not (site / "index.html").stat().st_size:
+              fail("The selected HTML is empty. Commit the actual page and start a new run.")
+
+      - name: Set up Java
         uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
-          java-version: '21'
+          distribution: temurin
+          java-version: "17"
 
-      - name: Create Capacitor Android project
-        working-directory: apk-build
-        run: |
-          npm init -y
-          npm install @capacitor/core@7 @capacitor/android@7
-          npm install -D @capacitor/cli@7
-          npx cap init "$APP_NAME" "$APP_ID" --web-dir www
-          npx cap add android
-          npx cap sync android
-          sed -i "s/versionCode [0-9]\+/versionCode ${VERSION_CODE}/" android/app/build.gradle
-          sed -i "s/versionName \"[^\"]*\"/versionName \"${VERSION_NAME}\"/" android/app/build.gradle
-
-      - name: Cache Gradle dependencies
-        uses: actions/cache@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
         with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: ${{ runner.os }}-gradle-${{ hashFiles('apk-build/android/**/*.gradle*', 'apk-build/android/gradle/wrapper/gradle-wrapper.properties') }}
-          restore-keys: |
-            ${{ runner.os }}-gradle-
+          node-version: "22"
 
-      - name: Build Debug APK
-        working-directory: apk-build/android
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Install Cordova
+        run: npm install --global cordova@13.0.0
+
+      - name: Build debug APK
         run: |
-          chmod +x gradlew
-          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
-          ./gradlew assembleDebug --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk "../../${APK_NAME}.apk"
+          APP_DIR="$RUNNER_TEMP/cordova-app"
+          cordova create "$APP_DIR" com.example.webapp WebApp
+          rm -rf "$APP_DIR/www"
+          mkdir -p "$APP_DIR/www"
+          cp -a "$RUNNER_TEMP/web-source/." "$APP_DIR/www/"
+          cd "$APP_DIR"
+          cordova platform add android@14.0.1
+          cordova build android --debug
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.APK_NAME }}-apk
-          path: ${{ env.APK_NAME }}.apk
+          name: webapp-debug-apk
+          path: ${{ runner.temp }}/cordova-app/platforms/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
-          retention-days: 30
